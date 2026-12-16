@@ -40,6 +40,7 @@ PACMAN_PACKAGES=(
     "proton-vpn-gtk-app"                              # VPN client
     "readline"
     "ripgrep"                                         # CLI better grep
+    "rsync"                                           # used by bin/xfer
     "solaar"                                          # Logitech device manager
     "sqlite"
     "tailscale"

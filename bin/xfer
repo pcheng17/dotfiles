@@ -1,0 +1,467 @@
+#!/usr/bin/env bash
+#
+# xfer - copy files to, from and between machines with rsync over ssh.
+# Kept compatible with bash 3.2 (stock macOS).
+
+set -eo pipefail
+
+STATE_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/xfer/last"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/xfer"
+
+DRY_RUN=""
+FOLLOW=""
+KEEP_DIRLINKS=""
+HOST=""
+PATHS=()
+DEST=""
+STAGE=""    # local staging dir used by cp
+CTL_DIR=""  # shared ssh connection
+SSH_OPTS=()
+
+show_help() {
+    cat << 'EOF'
+xfer - copy files to, from and between machines (rsync over ssh)
+
+USAGE
+  xfer send [host] [path...] [:dest]    Upload; dest defaults to the remote home
+  xfer get [host] [path...] [:dest]     Download; dest defaults to the current directory
+  xfer cp <host:path> <host:path>       Copy between machines, staged through this one
+  xfer browse [host] [path]             Pick remote files with fzf and download them
+  xfer repeat                           Run the last transfer again
+
+  Leave out the host or the paths to pick them with fzf.
+  Relative remote paths start at the remote home directory.
+
+OPTIONS
+  -n, --dry-run      Show what would be transferred
+  -L, --copy-links   Follow every symlink. By default only links you name are
+                     followed; links inside a directory are copied as links
+  -h, --help         Show this help
+
+EXAMPLES
+  xfer send agent1 file.txt
+  xfer send agent2 ./assets :projects/
+  xfer get agent1 results.csv
+  xfer get agent1 'logs/*.txt' :~/Downloads
+  xfer cp agent1:results.csv agent2:~/
+EOF
+}
+
+die() {
+    echo "xfer: $*" >&2
+    exit 1
+}
+
+cleanup() {
+    if [ -n "$STAGE" ]; then
+        chmod -R u+rwX "$STAGE" 2>/dev/null || true  # copied read-only directories
+        rm -rf "$STAGE" || true
+    fi
+    if [ -n "$CTL_DIR" ]; then
+        ssh "${SSH_OPTS[@]}" -O exit "$HOST" 2>/dev/null || true
+        rm -rf "$CTL_DIR"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+need() {
+    command -v "$1" >/dev/null 2>&1 || die "$1 is not installed"
+}
+
+# Hosts are passed to ssh, so one starting with "-" would be read as an option.
+check_host() {
+    case "$1" in
+        "" | -* | */* | *:* | *[[:space:]]*) die "invalid host: '$1'" ;;
+    esac
+}
+
+# ---- Paths ----
+
+strip_slashes() {
+    local p="$1"
+    while [ "${p%/}" != "$p" ] && [ "$p" != "/" ]; do p="${p%/}"; done
+    printf '%s' "$p"
+}
+
+# rsync starts in the remote home, so "~/x" is just "x".
+remote_path() {
+    case "$1" in
+        "~") ;;
+        "~/"*) printf '%s' "${1#\~/}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+# No trailing slash, so a directory is copied as itself and not as its contents.
+remote_source() {
+    local p
+    p=$(strip_slashes "$(remote_path "$1")")
+    case "$p" in
+        *$'\n'*) die "newlines in remote paths are not supported" ;;
+        :*) p="./$p" ;;  # would read as a :dest when repeated
+        "" | / | . | .. | */. | */..) die "name a file or directory to copy, not '$1'" ;;
+    esac
+    printf '%s' "$p"
+}
+
+local_source() {
+    local p="$1"
+    [ -e "$p" ] || die "no such file or directory: $p"
+    if [ -d "$p" ]; then
+        (CDPATH="" cd -- "$p" && pwd)
+    else
+        case "$p" in
+            /*) printf '%s' "$p" ;;
+            *) printf '%s' "$PWD/${p#./}" ;;
+        esac
+    fi
+}
+
+local_dest() {
+    case "$1" in
+        "" | .) printf '%s' "$PWD/" ;;
+        "~") printf '%s' "$HOME/" ;;
+        "~/"*) printf '%s' "$HOME/${1#\~/}" ;;
+        /*) printf '%s' "$1" ;;
+        *) printf '%s' "$PWD/$1" ;;
+    esac
+}
+
+# Single-quote a string for the remote shell.
+quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# Two sources with one name would land on the same file, and rsync keeps just one.
+check_names() {
+    local p seen="/"
+    for p in "$@"; do
+        p="${p##*/}"
+        case "$seen" in *"/$p/"*) die "more than one source is named '$p'" ;; esac
+        seen="$seen$p/"
+    done
+}
+
+# ---- Connection ----
+
+# Share one ssh connection to HOST between listing, checks and rsync.
+connect() {
+    if [ -n "$CTL_DIR" ]; then return; fi
+    CTL_DIR=$(mktemp -d /tmp/xfer.XXXXXX)
+    SSH_OPTS=(-o ControlMaster=auto -o "ControlPath=$CTL_DIR/s" -o ControlPersist=300)
+    export RSYNC_RSH="ssh ${SSH_OPTS[*]}"
+}
+
+# Is the remote path, or anything its wildcards match, a symlink?
+remote_is_link() {
+    local glob out
+    # Escape everything except wildcards, then keep escaped wildcards escaped.
+    glob=$(printf '%s' "$1" | sed -e 's|[^][*?A-Za-z0-9_./-]|\\&|g' -e 's/\\\\\([][*?]\)/\\\1/g')
+    case "$glob" in /*) ;; *) glob="./$glob" ;; esac
+    out=$(ssh -n "${SSH_OPTS[@]}" "$HOST" \
+        "sh -c $(quote "for f in $glob; do if [ -L \"\$f\" ]; then echo link; break; fi; done")") \
+        || die "cannot connect to $HOST"
+    [ "$out" = "link" ]
+}
+
+# ---- Transfers ----
+
+run_rsync() {
+    local opts=(-a --partial) status=0 arg
+    if [ $# -lt 2 ]; then return; fi
+    if [ -n "$FOLLOW" ]; then opts+=(-L); fi
+    # Uploading into a symlinked directory should not replace the link.
+    # (Newer rsyncs refuse, with an error, if it points outside the destination.)
+    if [ -n "$KEEP_DIRLINKS" ]; then opts+=(-K); fi
+    if [ -n "$DRY_RUN" ]; then
+        opts+=(--dry-run --itemize-changes)
+    elif rsync --info=help >/dev/null 2>&1; then
+        opts+=(-h --info=progress2)
+    else
+        opts+=(--progress)
+    fi
+    if rsync --info=help >/dev/null 2>&1; then
+        opts+=(-s)  # keep the remote shell away from the paths
+    else
+        # Stock macOS rsync may hand remote paths to the remote shell unquoted.
+        for arg in "$@"; do
+            case "$arg" in
+                /*) ;;
+                *[!]A-Za-z0-9_./:@%+=,*?[-]*)
+                    die "this rsync cannot safely handle '$arg'; install a newer one (brew install rsync)" ;;
+            esac
+        done
+    fi
+    rsync "${opts[@]}" -- "$@" || status=$?
+    if [ "$status" -ne 0 ]; then
+        echo "xfer: transfer failed (rsync exit $status)" >&2
+        if [ -z "$DRY_RUN" ]; then echo "xfer: run 'xfer repeat' to try again" >&2; fi
+        exit "$status"
+    fi
+}
+
+# Saved before running, so a failed transfer can be repeated too.
+save_last() {
+    if [ -n "$DRY_RUN" ]; then return; fi
+    mkdir -p "$(dirname "$STATE_FILE")"
+    if [ -n "$FOLLOW" ]; then set -- -L "$@"; fi
+    printf '%s\0' "$@" > "$STATE_FILE"
+}
+
+# Split "host path... :dest" into HOST, PATHS and DEST.
+parse_transfer() {
+    if [ $# -gt 0 ]; then
+        case "$1" in
+            :*) ;;
+            *) HOST="$1"; shift ;;
+        esac
+    fi
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            :*)
+                [ $# -eq 1 ] || die "the :dest argument must come last"
+                DEST="${1#:}"
+                ;;
+            *) PATHS+=("$1") ;;
+        esac
+        shift
+    done
+    if [ -z "$HOST" ]; then pick_host; fi
+    check_host "$HOST"
+}
+
+cmd_send() {
+    local p abs sources=() plain=() links=()
+    parse_transfer "$@"
+    if [ ${#PATHS[@]} -eq 0 ]; then pick_local; fi
+    for p in "${PATHS[@]}"; do
+        abs=$(local_source "$p")
+        sources+=("$abs")
+        if [ -L "$abs" ]; then links+=("$abs"); else plain+=("$abs"); fi
+    done
+    check_names "${sources[@]}"
+    DEST=$(remote_path "$DEST")
+    save_last send "$HOST" "${sources[@]}" ":$DEST"
+    KEEP_DIRLINKS=1
+    run_rsync "${plain[@]}" "$HOST:$DEST"
+    # A bare link would usually dangle on the other machine.
+    FOLLOW=1
+    run_rsync "${links[@]}" "$HOST:$DEST"
+}
+
+cmd_get() {
+    parse_transfer "$@"
+    if [ ${#PATHS[@]} -eq 0 ]; then
+        browse ""
+    else
+        download
+    fi
+}
+
+# Fetch PATHS from HOST into DEST.
+download() {
+    local p src sources=() plain=() links=()
+    for p in "${PATHS[@]}"; do
+        src=$(remote_source "$p")
+        sources+=("$src")
+    done
+    check_names "${sources[@]}"
+    DEST=$(local_dest "$DEST")
+    save_last get "$HOST" "${sources[@]}" ":$DEST"
+    connect
+    for src in "${sources[@]}"; do
+        if remote_is_link "$src"; then links+=("$HOST:$src"); else plain+=("$HOST:$src"); fi
+    done
+    run_rsync "${plain[@]}" "$DEST"
+    FOLLOW=1
+    run_rsync "${links[@]}" "$DEST"
+}
+
+cmd_cp() {
+    local from to src dest
+    [ $# -eq 2 ] || die "usage: xfer cp <host:path> <host:path>"
+    case "$1" in *:*) ;; *) die "not a host:path: $1" ;; esac
+    case "$2" in *:*) ;; *) die "not a host:path: $2" ;; esac
+    from="${1%%:*}"
+    to="${2%%:*}"
+    check_host "$from"
+    check_host "$to"
+    src=$(remote_source "${1#*:}")
+    dest=$(remote_path "${2#*:}")
+    save_last cp "$from:$src" "$to:$dest"
+
+    # Not /tmp, which is often RAM-backed.
+    mkdir -p "$CACHE_DIR"
+    STAGE=$(mktemp -d "$CACHE_DIR/cp.XXXXXX")
+
+    HOST="$from"
+    connect
+    if remote_is_link "$src"; then FOLLOW=1; fi
+    echo "$from -> here"
+    run_rsync "$from:$src" "$STAGE/"
+    if [ -n "$DRY_RUN" ]; then
+        echo "here -> $to:${dest:-~} (not checked in a dry run)"
+        return
+    fi
+    echo "here -> $to"
+    unset RSYNC_RSH  # that connection is to the first host
+    shopt -s dotglob nullglob
+    run_rsync "$STAGE"/* "$to:$dest"
+}
+
+cmd_repeat() {
+    local arg args=()
+    [ $# -eq 0 ] || die "repeat takes no arguments"
+    [ -s "$STATE_FILE" ] || die "no previous transfer"
+    while IFS= read -r -d '' arg; do args+=("$arg"); done < "$STATE_FILE"
+    if [ "${args[0]}" = "-L" ]; then
+        FOLLOW=1
+        args=("${args[@]:1}")
+    fi
+    printf 'xfer%s' "${FOLLOW:+ -L}"
+    printf ' %q' "${args[@]}"
+    echo
+    case "${args[0]}" in
+        send | get | cp) "cmd_${args[0]}" "${args[@]:1}" ;;
+        *) die "cannot read $STATE_FILE" ;;
+    esac
+}
+
+# ---- Pickers ----
+
+# Names from the ssh config, then any unhashed ones from known_hosts.
+list_hosts() {
+    {
+        cat ~/.ssh/config ~/.ssh/config.d/* 2>/dev/null \
+            | awk 'tolower($1) == "host" { for (i = 2; i <= NF; i++) if ($i !~ /[*?!]/) print $i }'
+        awk '$1 !~ /^[|@#]/ { n = split($1, h, ","); for (i = 1; i <= n; i++) if (h[i] !~ /[][*?!:]/) print h[i] }' \
+            ~/.ssh/known_hosts 2>/dev/null
+    } | awk '!seen[$0]++' || true
+}
+
+# The typed text comes back too, so hosts missing from the list still work.
+pick_host() {
+    local out status=0
+    need fzf
+    out=$(list_hosts | fzf --height=50% --border --print-query \
+        --prompt="Host> " --header="Pick a host or type one") || status=$?
+    if [ "$status" -gt 1 ]; then exit "$status"; fi
+    HOST=$(printf '%s\n' "$out" | tail -n 1)
+    [ -n "$HOST" ] || die "no host picked"
+}
+
+pick_local() {
+    local p
+    need fzf
+    while IFS= read -r -d '' p; do
+        PATHS+=("$p")
+    done < <(find . -mindepth 1 -name .git -prune -o -mindepth 1 -print0 2>/dev/null \
+        | fzf --read0 --print0 --multi --height=50% --border \
+            --prompt="Send to $HOST> " --header="Tab selects several")
+    if [ ${#PATHS[@]} -eq 0 ]; then exit 130; fi
+}
+
+cmd_browse() {
+    [ $# -le 2 ] || die "usage: xfer browse [host] [path]"
+    HOST="$1"
+    if [ -z "$HOST" ]; then pick_host; fi
+    check_host "$HOST"
+    browse "$(remote_path "$2")"
+}
+
+browse() {
+    local dir="$1" listing out status key line picks
+    need fzf
+    connect
+    export XFER_HOST="$HOST" XFER_CTL="$CTL_DIR/s" XFER_DIR XFER_SELF
+    XFER_SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+
+    while true; do
+        # First line is the absolute directory, the rest are its entries.
+        listing=$(ssh -n "${SSH_OPTS[@]}" "$HOST" \
+            "cd ${dir:+$(quote "$dir")} && pwd && { ls -1ApL 2>/dev/null; true; }") \
+            || die "cannot list ${dir:-the home directory} on $HOST"
+        dir="${listing%%$'\n'*}"
+        XFER_DIR="$dir"
+
+        status=0
+        out=$({ printf '%s\n' "$listing" | tail -n +2; echo "../"; } \
+            | fzf --multi --border --expect=ctrl-h,ctrl-d \
+                --prompt="$HOST:${dir%/}/" \
+                --header=$'Enter: open/download | Tab: select\nCtrl-D: download dir | Ctrl-H: up' \
+                --preview='"$XFER_SELF" __preview -- {}') || status=$?
+        case "$status" in
+            0) ;;
+            1) continue ;;
+            *) exit "$status" ;;
+        esac
+
+        key="${out%%$'\n'*}"
+        picks=()
+        while IFS= read -r line; do
+            picks+=("$line")
+        done < <(printf '%s\n' "$out" | tail -n +2)
+
+        if [ "$key" = "ctrl-h" ]; then
+            dir=$(dirname "$dir")
+        elif [ ${#picks[@]} -eq 1 ] && [ "${picks[0]}" = "../" ]; then
+            dir=$(dirname "$dir")
+        elif [ -z "$key" ] && [ ${#picks[@]} -eq 1 ] && [ "${picks[0]%/}" != "${picks[0]}" ]; then
+            dir="${dir%/}/${picks[0]%/}"
+        else
+            break
+        fi
+    done
+
+    PATHS=()
+    for line in "${picks[@]}"; do
+        if [ "$line" = "../" ]; then continue; fi
+        # rsync expands wildcards in remote paths; these names are literal.
+        PATHS+=("$(printf '%s' "${dir%/}/$line" | sed 's/[][*?]/\\&/g')")
+    done
+    download
+}
+
+# Run by fzf for the highlighted entry. Control characters are dropped so a
+# binary file cannot garble the terminal.
+cmd_preview() {
+    local f
+    f=$(quote "${XFER_DIR%/}/$1")
+    ssh -o "ControlPath=$XFER_CTL" "$XFER_HOST" \
+        "if [ -d $f ]; then ls -lAp $f | head -n 200; elif [ -f $f ]; then head -c 20000 $f; else echo 'No preview'; fi" 2>&1 \
+        | LC_ALL=C tr -cd '\11\12\40-\176\200-\377'
+}
+
+# ---- Main ----
+
+args=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -n | --dry-run) DRY_RUN=1 ;;
+        -L | --copy-links) FOLLOW=1 ;;
+        -h | --help) show_help; exit 0 ;;
+        --) shift; args+=("$@"); break ;;
+        -*) die "unknown option: $1 (put -- before names that start with a dash)" ;;
+        *) args+=("$1") ;;
+    esac
+    shift
+done
+set -- "${args[@]}"
+
+if [ $# -eq 0 ]; then
+    show_help
+    exit 1
+fi
+cmd="$1"
+shift
+
+need ssh
+need rsync
+case "$cmd" in
+    send | get | cp | browse | repeat) "cmd_$cmd" "$@" ;;
+    __preview) cmd_preview "$@" ;;
+    help) show_help ;;
+    *) die "unknown command: $cmd (see xfer --help)" ;;
+esac
