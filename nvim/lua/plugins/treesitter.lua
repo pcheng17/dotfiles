@@ -9,6 +9,7 @@ local parsers = {
     "cpp",
     "diff",
     "go",
+    "hlsl",
     "html",
     "javascript",
     "jsdoc",
