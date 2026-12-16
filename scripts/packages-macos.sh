@@ -30,6 +30,7 @@ BREW_PACKAGES=(
     "raylib"
     "restic"
     "ripgrep"
+    "rsync"     # used by bin/xfer; stock macOS version lacks total progress
     "tailscale"
     "terminal-notifier"  # used by bin/shl
     "tree"
